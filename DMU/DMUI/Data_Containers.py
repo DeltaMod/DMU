@@ -9,18 +9,22 @@ import numpy as np
 import re
 from pathlib import Path
 import copy 
-
+import pypalmsens as ps
+    
 try:
     from .Plotting_Tools import *
     from ..data_import_tools import (
         Keithley_xls_read_file, build_device_data, save_device_data,
         find_log_file, find_gui_log_file, gui_log_path, _log_fingerprint)
+    from ..custom_logger import get_custom_logger
 except ImportError:
     from DMU.DMUI.Plotting_Tools import *
     from DMU.data_import_tools import (
         Keithley_xls_read_file, build_device_data, save_device_data,
         find_log_file, find_gui_log_file, gui_log_path, _log_fingerprint)
-    
+    from DMU.custom_logger import get_custom_logger
+
+logger = get_custom_logger("DMUI_DataContainers")
 
 """
 ################################################################### 
@@ -525,59 +529,312 @@ class DataSource(Protocol):
         Identity fields: RunID for Keithley, Timestamp for PalmSens.
         """
         
+def _load_pssession(path):
+    """Parse a .pssession file into a list of pypalmsens measurement objects.
+
+    Local to Data_Containers so PalmSensSource does not depend on
+    DMUI_v2.load_session_file (which lives in the GUI layer and is not
+    importable here). The `pypalmsens` import is deferred so this module
+    loads cleanly on machines without pypalmsens installed, as long as
+    no one actually calls the helper.
+    """
+    filepath = Path(path)
+    return ps.load_session_file(filepath)
+
+
 class PalmSensSource:
+    """
+    PalmSens .pssession source.
+
+    Source with same format as KeithleySource so they can join the data king, togetherrrr, as familyyyy
+    
+    PyPalmsens does something interesting with the data that makes writing this a bit more difficult. 
+    For normal CV data, we can simply: 
+        SESSIONDATA = ps.load_session_file(filepath) (we assume SESSIONDATA[0] is a CV, and SESSIONDATA[1] is an EIS)
+        CURVE1 = SESSIONDATA[0].curves[0]; CURVE2 = SESSIONDATA[0].curves[1] etc.
+        But if the data is e.g. Electrochemical impedance spectroscopy (EIS) then we must construct the curve objects on the fly.
+        DataSet = SESSIONDATA[1].dataset
+        DataSet.arrays() gives you a list of all "arrays" and from here, you could either get the names and do
+        DataSet.curve("Current","Potential") which we can now plot, but this will give such a huge number of permutations it's not wise
+        
+        Instead, we can serialise the data like this:
+        DataDict    = {ds.name:{"unit":ds.unit,"data":ds.to_numpy()} for ds in DataSet.arrays()} 
+        
+        And now we can have default combinations of plots instead, with "Template" being an option to choose different data? Doing it this way also saves the unit, but we end up not reading "curve" data instead...
+
+    pypalmsens always exposes:
+      dat.title
+      dat.timestamp
+      dat.n_curves
+      dat.curves                → list of Curve objects
+      dat._psmeasurement.Method.Notes   → comment
+      dat.device                → object; public attrs = per-run metadata
+
+    Curve objects expose (via helpers in Plotting_Tools):
+      curve_to_xy(c)            → (x, y) arrays
+      curve_display_name(c)     → human label
+      c.x_unit, c.y_unit
+
+    Session parsing is cached by (path, mtime), so `peek_classified()`
+    (called on every tree rebuild) and `load()` (called when the user
+    clicks a measurement) share one `_load_pssession()` call per session.
+    A file whose parse raises yields an empty session list rather than
+    propagating — so a corrupt .pssession still appears in the tree
+    (with zero measurements) instead of silently vanishing.
+    """
     name = "palmsens"
+
+    def __init__(self):
+        self._session_cache: dict[Path, tuple[float, list]] = {}
 
     def can_load(self, path: Path) -> bool:
         return path.suffix.lower() == ".pssession"
 
-    def load(self, path: Path, **kwargs) -> LoadedFile:
-        DATA = ps.load_session_file(str(path))
-        measurements = []
-        for i, dat in enumerate(DATA):
-            curves = []
-            for c in (dat.curves if getattr(dat, "n_curves", 0) else []):
-                x, y = curve_to_xy(c)
-                curves.append(CurveData(
-                    name=curve_display_name(c),
-                    x=x, y=y,
-                    x_unit=getattr(c, "x_unit", ""),
-                    y_unit=getattr(c, "y_unit", ""),
-                ))
-            ts = getattr(dat, "timestamp", "")
-            notes = getattr(
-                getattr(getattr(dat, "_psmeasurement", None), "Method", None),
-                "Notes", ""
-            )
-            measurements.append(Measurement(
-                measurement_id=i,
-                title=getattr(dat, "title", "") or path.stem,
-                timestamp=ts,
-                comment=notes,
-                curves=curves,
-                log={"Comment": notes} if notes else {},
-                run_info={},       # placeholder — fill in later
-                raw_info={},       # placeholder — fill in later
-            ))
-        return LoadedFile(path=path, source_type=self.name, measurements=measurements)
+    # -- logbook schema -----------------------------------------------------
 
     def log_field_names(self) -> list[str]:
-        # PalmSens has no per-run logbook fields beyond Comment.
+        """PalmSens has no per-run logbook; nothing extra to fill in.
+        Comment is handled separately by the GUI."""
         return []
 
     def readonly_log_fields(self) -> set[str]:
-        return set()
-    
+        return {"RunID", "Timestamp"}
+
+    # -- session cache ------------------------------------------------------
+
+    def _sessions(self, path: Path) -> list:
+        """Return the parsed pypalmsens session list for `path`, cached
+        by (resolved path, mtime). A parse failure is recorded as an
+        empty list so callers don't have to guard."""
+        path = Path(path).resolve()
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return []
+
+        hit = self._session_cache.get(path)
+        if hit and hit[0] == mtime:
+            return hit[1]
+
+        try:
+            DATA = _load_pssession(path)
+        except Exception as exc:
+            logger.warning(
+                f"PalmSens: failed to parse {path.name}: {exc}")
+            DATA = []
+
+        self._session_cache[path] = (mtime, DATA)
+        return DATA
+
+    # -- cheap peek ---------------------------------------------------------
+
+    def list_measurements(self, path: Path) -> list[tuple[int, str]]:
+        """Cheap listing. pypalmsens has no lazy API, but the session
+        cache ensures one parse is shared with the subsequent load()."""
+        DATA = self._sessions(path)
+        out: list[tuple[int, str]] = []
+        for i, dat in enumerate(DATA):
+            try:
+                title = getattr(dat, "title", "") or path.stem
+                n = int(getattr(dat, "n_curves", 0) or 0)
+                label = (f"{title} ({n} curve{'s' if n != 1 else ''})"
+                         if n else title)
+            except Exception:
+                label = f"measurement {i}"
+            out.append((i, label))
+        return out
+
     def peek_classified(self, path: Path):
-        """PalmSens has no per-measurement logbook; report no device/subdevice
-        so the classified tree falls back to file-level regex classification."""
+        """PalmSens has no per-run device/subdevice in the logbook sense;
+        return None to let the classified tree fall back to the
+        file-level regex classifier."""
         return [(mid, title, None, None)
                 for mid, title in self.list_measurements(path)]
-    def list_measurements(self, path: Path) -> list[tuple[int, str]]:
-        # Reuse load() but discard curves — pypalmsens doesn't give a cheaper path
-        lf = self.load(path)
-        return [(m.measurement_id, m.curves[0].name if m.curves else "no curves")
-                for m in lf.measurements]
+
+    # -- full load ----------------------------------------------------------
+
+    def load(self, path: Path, **kwargs) -> LoadedFile:
+        DATA = self._sessions(path)
+        measurements: list[Measurement] = []
+        for i, dat in enumerate(DATA):
+            try:
+                measurements.append(self._build_measurement(path, i, dat))
+            except Exception as exc:
+                # One malformed measurement must not blank the whole file.
+                logger.warning(
+                    f"PalmSens: skipping measurement {i} in "
+                    f"{path.name}: {exc}")
+        return LoadedFile(
+            path=Path(path),
+            source_type=self.name,
+            measurements=measurements,
+            group=None,
+            subdevice=None,
+            device_data=None,
+            pkl_path=None,
+            folder_store=None,
+        )
+
+    # -- measurement builder ------------------------------------------------
+
+    def _build_measurement(
+        self, path: Path, i: int, dat
+    ) -> Measurement:
+        curves: list[CurveData] = []
+        columns: dict[str, np.ndarray] = {}
+        column_units: dict[str, str] = {}
+
+        for ci, c in enumerate(getattr(dat, "curves", []) or []):
+            try:
+                x, y = curve_to_xy(c)
+            except Exception:
+                continue
+            if x is None or y is None:
+                continue
+            x = np.asarray(x, dtype=float)
+            y = np.asarray(y, dtype=float)
+            if x.size == 0 or y.size == 0:
+                continue
+
+            x_unit = getattr(c, "x_unit", "") or ""
+            y_unit = getattr(c, "y_unit", "") or ""
+            raw_name = (curve_display_name(c)
+                        or getattr(c, "name", "")
+                        or f"curve{ci + 1}")
+
+            # Column keys mirror Keithley's "a|b" source_key convention.
+            xk = self._col_key(raw_name, "x", columns)
+            yk = self._col_key(raw_name, "y", columns)
+            columns[xk] = x
+            columns[yk] = y
+            column_units[xk] = x_unit
+            column_units[yk] = y_unit
+
+            curves.append(CurveData(
+                name=raw_name,
+                x=x, y=y,
+                x_unit=x_unit,
+                y_unit=y_unit,
+                source_key=f"{xk}|{yk}",
+                segments=None,      # PalmSens has no sweep segments
+            ))
+
+        # -- comment / log ---------------------------------------------
+        notes = ""
+        try:
+            notes = getattr(dat._psmeasurement.Method, "Notes", "") or ""
+        except Exception:
+            pass
+
+        log: dict = {"RunID": str(i)}
+        if notes:
+            log["Comment"] = notes
+
+        # -- run_info: driven by dat.device's public attributes --------
+        # The old plot_psense showed this is the ONLY structured per-run
+        # metadata PalmSens gives us, so it's what we surface.
+        device_fields = self._device_public_fields(dat)
+        run_info: dict = {}
+        if device_fields:
+            # Join identical to the old plotter, for parity with printed
+            # output users already recognise.
+            run_info["Device"] = "_".join(
+                str(v) for v in device_fields.values())
+        ts = getattr(dat, "timestamp", "")
+        if ts:
+            run_info["Timestamp"] = str(ts)
+
+        # -- raw_info: everything, structured --------------------------
+        raw_info: dict = {
+            "title":     str(getattr(dat, "title", "") or ""),
+            "timestamp": str(getattr(dat, "timestamp", "") or ""),
+            "n_curves":  int(getattr(dat, "n_curves", 0) or 0),
+            "device":    device_fields,
+        }
+        try:
+            method_vars = {
+                k: (v if isinstance(v, (str, int, float, bool))
+                    else str(v))
+                for k, v in vars(dat._psmeasurement.Method).items()
+                if not k.startswith("_")
+            }
+            if method_vars:
+                raw_info["method"] = method_vars
+        except Exception:
+            pass
+
+        try:
+            raw_info["curves"] = [
+                {
+                    "name":     str(curve_display_name(c)),
+                    "x_unit":   getattr(c, "x_unit", ""),
+                    "y_unit":   getattr(c, "y_unit", ""),
+                    "n_points": int(len(getattr(c, "x", []) or [])),
+                }
+                for c in (getattr(dat, "curves", []) or [])
+            ]
+        except Exception:
+            pass
+
+        return Measurement(
+            measurement_id=i,
+            title=(getattr(dat, "title", "") or f"{path.stem}::{i}"),
+            timestamp=str(getattr(dat, "timestamp", "") or ""),
+            comment=notes,
+            curves=curves,
+            metadata={
+                "run_key": str(i),
+                "source_file": str(path),
+                "source_type": self.name,
+            },
+            log=log,
+            run_info=run_info,
+            raw_info=raw_info,
+            columns=columns,
+            column_units=column_units,
+            segments=[],
+        )
+
+    # -- helpers ------------------------------------------------------------
+
+    @staticmethod
+    def _device_public_fields(dat) -> dict:
+        """Return {attr: str(value)} for dat.device's public attributes.
+
+        Mirrors the old plot_psense line:
+            dir(dat.device) if "_" not in attr
+        Values are stringified because the underlying protobuf fields
+        aren't always JSON-serialisable.
+        """
+        out: dict = {}
+        try:
+            dev = getattr(dat, "device", None)
+            if dev is None:
+                return out
+            for attr in dir(dev):
+                if attr.startswith("_"):
+                    continue
+                try:
+                    val = getattr(dev, attr)
+                except Exception:
+                    continue
+                if callable(val):
+                    continue           # skip methods
+                out[attr] = str(val)
+        except Exception:
+            pass
+        return out
+
+    @staticmethod
+    def _col_key(raw_name: str, axis: str, existing: dict) -> str:
+        """De-duplicated column key, e.g. 'Current (y)' or 'Current (y) #2'."""
+        base = f"{raw_name} ({axis})"
+        if base not in existing:
+            return base
+        n = 2
+        while f"{base} #{n}" in existing:
+            n += 1
+        return f"{base} #{n}"
     
 class KeithleySource:
     name = "keithley"

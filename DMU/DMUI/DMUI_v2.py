@@ -86,19 +86,6 @@ from scipy.interpolate import splrep, splev
 from scipy.optimize import curve_fit
   
 # ---------------------------------------------------------------------------
-# pypalmsens integration
-# ---------------------------------------------------------------------------
-
-PSSESSION_GLOB = "*.pssession"  # file pattern shown in the file list
-
-
-def load_session_file(filepath: Path):
-    """Load a .pssession file and return the list of measurements (DATA)."""
-    import pypalmsens as ps
-    return ps.load_session_file(str(filepath))
-
-
-# ---------------------------------------------------------------------------
 # Per-measurement operator state, persisted as JSON, never touches raw data
 # ---------------------------------------------------------------------------
 
@@ -233,7 +220,10 @@ class _ResponsiveCanvas(FigureCanvas):
 # Small config: remembers which folders you've added, across sessions. Change this to a local directory later.
 # ---------------------------------------------------------------------------
 
-CONFIG_PATH = Path.home() / ".config" / "DMUI"
+if platform.system() == "Windows":
+    CONFIG_PATH = Path(os.environ.get("APPDATA", Path.home())) / "DMUI"
+else:
+    CONFIG_PATH = Path.home() / ".config" / "DMUI"
 WORKSPACE_PATH = CONFIG_PATH/ "workspace.json"
 DISPLAY_PATH = CONFIG_PATH / "display.json"
 RCPARAMS_OVERRIDE_PATH = CONFIG_PATH / "rcparams_override.json"
